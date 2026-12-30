@@ -1,0 +1,176 @@
+//@version=6
+indicator("NQ range forecast", overlay = true, max_labels_count = 300)
+
+// How big will the 9:30 to 16:00 range be? Same model as nq_range.py, fitted on April 2011 to December 2025.
+// Put it on an NQ1! or MNQ1! chart of 15 minutes or less. The numbers are in points of that chart. Research, not investment advice.
+
+const string NY = "America/New_York"
+const string UNKNOWN = "Don't know"
+const string NEGATIVE = "Negative"
+const string POSITIVE = "Positive"
+const color INK = #000000
+
+const string GAMMA_TIP = "The sign at last night's close. It only counts for the newest session. Older sessions use the average of both signs."
+string qqqGamma = input.string(UNKNOWN, "QQQ dealer gamma", options = [UNKNOWN, NEGATIVE, POSITIVE], tooltip = GAMMA_TIP)
+string spyGamma = input.string(UNKNOWN, "SPY dealer gamma", options = [UNKNOWN, NEGATIVE, POSITIVE], tooltip = GAMMA_TIP)
+string release = input.string("None", "Big release that session", options = ["None", "Fed", "CPI", "Jobs"], tooltip = "Only counts for the newest session.")
+bool showEdges = input.bool(false, "Show where the expected range is used up", tooltip = "Session low plus, and session high minus, the expected range. These are not reversal levels: in the tests price did not turn there more often than anywhere else.")
+bool showWeak = input.bool(true, "Mark weak closes", tooltip = "A session that is in the bottom fifth of its range at 15:55. Since May 2013 the Nasdaq rose 0.23% on average by the next close, against 0.04% on other days. On a 15-minute chart it is read at 16:00.")
+string vixSymbol = input.symbol("TVC:VIX", "VIX")
+
+if timeframe.in_seconds(timeframe.main_period) > 900
+    runtime.error("Please use a chart of 15 minutes or less.")
+
+minuteOf(int t) => hour(t, NY) * 60 + minute(t, NY)
+weekday(int t) => dayofweek(t, NY) != dayofweek.saturday and dayofweek(t, NY) != dayofweek.sunday
+dateOf(int t) => year(t, NY) * 10000 + month(t, NY) * 100 + dayofmonth(t, NY)
+isInside(int t) => minuteOf(t) >= 570 and minuteOf(t) < 960 and weekday(t)
+
+// The session a bar belongs to: today's until 16:00, the next weekday's after that.
+sessionOf(int t) =>
+    int noon = timestamp(NY, year(t, NY), month(t, NY), dayofmonth(t, NY), 12, 0)
+    if minuteOf(t) >= 960
+        noon += 86400000
+    if dayofweek(noon, NY) == dayofweek.saturday
+        noon += 2 * 86400000
+    else if dayofweek(noon, NY) == dayofweek.sunday
+        noon += 86400000
+    dateOf(noon)
+
+// Past sessions, read from 15-minute bars: the range of each one in % of its close. Half days are left out.
+pastRanges() =>
+    var float top = na
+    var float bottom = na
+    var float lastClose = na
+    var int bars = 0
+    var array<float> sizes = array.new<float>()
+    bool inside = isInside(time)
+    if not inside and bars > 0
+        if bars >= 20
+            sizes.push((top - bottom) / close[1] * 100)
+            lastClose := close[1]
+            if sizes.size() > 22
+                sizes.shift()
+        bars := 0
+    if inside
+        top := bars == 0 ? high : math.max(top, high)
+        bottom := bars == 0 ? low : math.min(bottom, low)
+        bars += 1
+    int n = sizes.size()
+    float day = n > 0 ? sizes.last() : na
+    float week = n >= 5 ? sizes.slice(n - 5, n).avg() : na
+    float monthly = n >= 15 ? sizes.avg() : na
+    [day, week, monthly, lastClose]
+
+[day, week, monthly, price] = request.security(syminfo.tickerid, "15", pastRanges())
+[vixTime, vixClose, vixBefore] = request.security(vixSymbol, "D", [time, close, close[1]], lookahead = barmerge.lookahead_on)
+
+// The VIX close of the evening before the session.
+int thisSession = sessionOf(time)
+float vix = fixnan(dateOf(vixTime)) == thisSession ? fixnan(vixBefore) : fixnan(vixClose)
+
+bool newest = thisSession == sessionOf(last_bar_time)
+sign(string choice, float usual) => not newest or choice == UNKNOWN ? usual : choice == NEGATIVE ? 1.0 : 0.0
+float news = not newest ? 0.0 : release == "Fed" ? 0.2185 : release == "CPI" ? 0.1644 : release == "Jobs" ? 0.0762 : 0.0
+
+float evening = -1.3943 + 0.1108 * math.log(day) + 0.2621 * math.log(week) + 0.1222 * math.log(monthly) + 0.4701 * math.log(vix) + 0.1057 * sign(spyGamma, 0.541) + 0.099 * sign(qqqGamma, 0.534) + news
+
+// During the session: one line per half hour, 10:00 to 15:30.
+var array<float> START = array.from(0.3566, 0.3097, 0.2664, 0.2322, 0.2013, 0.1759, 0.1553, 0.1346, 0.1132, 0.0863, 0.062, 0.0339)
+var array<float> EVENING = array.from(0.6076, 0.4912, 0.4198, 0.3624, 0.3219, 0.2842, 0.256, 0.225, 0.1944, 0.1183, 0.0721, 0.0424)
+var array<float> SO_FAR = array.from(0.4419, 0.5655, 0.6411, 0.6995, 0.7408, 0.7774, 0.8069, 0.8347, 0.8583, 0.93, 0.9629, 0.9783)
+var array<float> LOW80 = array.from(-0.4329, -0.391, -0.3474, -0.3186, -0.2858, -0.254, -0.2283, -0.2025, -0.1752, -0.1243, -0.0869, -0.0498)
+var array<float> LOW50 = array.from(-0.245, -0.2316, -0.214, -0.2025, -0.1905, -0.1763, -0.1623, -0.1473, -0.1305, -0.0994, -0.0719, -0.0415)
+var array<float> HIGH50 = array.from(0.2121, 0.1898, 0.1729, 0.1569, 0.147, 0.1245, 0.1106, 0.0952, 0.0798, 0.0544, 0.0367, 0.0021)
+var array<float> HIGH80 = array.from(0.4539, 0.4169, 0.3946, 0.3632, 0.3384, 0.3115, 0.2898, 0.2681, 0.2392, 0.1947, 0.1644, 0.1009)
+var array<float> FINAL = array.from(0.005, 0.039, 0.084, 0.134, 0.187, 0.238, 0.283, 0.333, 0.392, 0.464, 0.553, 0.663)
+
+// The night, from 18:00 to 9:29. It sharpens the forecast at 9:30, and from 10:00 on the session's own range takes over. Needs a chart with extended hours.
+var float nightTop = na
+var float nightBottom = na
+int starts = minuteOf(time)
+bool night = starts >= 1080 or starts < 570
+if starts >= 1080 and not (minuteOf(time[1]) >= 1080 and dateOf(time) == dateOf(time[1]))
+    nightTop := high
+    nightBottom := low
+else if night
+    nightTop := math.max(nightTop, high)
+    nightBottom := math.min(nightBottom, low)
+float beforeOpen = nightTop > nightBottom ? 0.0956 + 0.7561 * evening + 0.2123 * math.log((nightTop - nightBottom) / price * 100) : na
+
+// Today's session so far.
+var float top = na
+var float bottom = na
+var float measured = na
+var float opening = na
+var float centre = na
+var bool usesNight = false
+var int mark = na
+var float anchor = na
+bool inside = isInside(time)
+bool opens = inside and (not isInside(time[1]) or dateOf(time) != dateOf(time[1]))
+if opens
+    top := high
+    bottom := low
+    measured := na
+    mark := na
+    opening := evening
+    usesNight := not na(beforeOpen)
+    centre := usesNight ? beforeOpen : evening
+    anchor := price
+else if inside
+    top := math.max(top, high)
+    bottom := math.min(bottom, low)
+else if starts >= 960 and starts < 1080
+    nightTop := na
+    nightBottom := na
+int clock = minuteOf(time_close)
+if inside and clock >= 600 and clock <= 930 and clock % 30 == 0
+    mark := int((clock - 600) / 30)
+    measured := top - bottom
+    centre := START.get(mark) + EVENING.get(mark) * opening + SO_FAR.get(mark) * math.log(measured / anchor * 100)
+
+bool waiting = not inside
+bool late = inside and not na(mark)
+bool atOpen = waiting ? night and clock == 570 and not na(beforeOpen) : not late and usesNight
+float middle = not waiting ? centre : atOpen ? beforeOpen : evening
+float base = waiting ? price : anchor
+float floor_ = late ? measured : 0.0
+points(float error) => math.max(math.exp(middle + error) / 100 * base, floor_)
+float expected = points(0)
+float low80 = points(late ? LOW80.get(nz(mark)) : atOpen ? -0.4578 : -0.489)
+float low50 = points(late ? LOW50.get(nz(mark)) : atOpen ? -0.2587 : -0.2692)
+float high50 = points(late ? HIGH50.get(nz(mark)) : atOpen ? 0.2374 : 0.2482)
+float high80 = points(late ? HIGH80.get(nz(mark)) : atOpen ? 0.4852 : 0.5079)
+
+plot(expected, "Expected range", display = display.data_window)
+plot(low80, "Low end, 8 in 10", display = display.data_window)
+plot(high80, "High end, 8 in 10", display = display.data_window)
+plot(inside ? top - bottom : na, "Range so far", display = display.data_window)
+plot(night ? nightTop - nightBottom : na, "Range of the night", display = display.data_window)
+plot(showEdges and inside ? bottom + expected : na, "Used up, going up", color = INK, linewidth = 1, style = plot.style_linebr)
+plot(showEdges and inside ? top - expected : na, "Used up, going down", color = INK, linewidth = 1, style = plot.style_linebr)
+
+// Weak close: in the bottom fifth of the session at 15:55.
+bool decides = inside and minuteOf(time_close) >= 955 and minuteOf(time) < 955 and top > bottom
+float strength = decides ? (close - bottom) / (top - bottom) : na
+bool weak = decides and strength < 0.2
+plot(strength, "Close within the range", display = display.data_window)
+if showWeak and weak and barstate.isconfirmed
+    label.new(bar_index, low, "Weak close " + str.tostring(strength * 100, "#") + "%", yloc = yloc.belowbar, style = label.style_label_up, color = INK, textcolor = color.white, size = size.small)
+alertcondition(weak, "Weak close", "NQ is in the bottom fifth of its session at 15:55.")
+
+// The table.
+var table panel = table.new(position.top_right, 2, 6, bgcolor = color.white, frame_color = INK, frame_width = 1)
+row(int i, string name, string value) =>
+    table.cell(panel, 0, i, name, text_color = INK, text_halign = text.align_left, text_size = size.small)
+    table.cell(panel, 1, i, value, text_color = INK, text_halign = text.align_right, text_size = size.small)
+if barstate.islast
+    string whole = "#"
+    row(0, "Expected range", str.tostring(expected, whole))
+    row(1, "Half of days", str.tostring(low50, whole) + " to " + str.tostring(high50, whole))
+    row(2, "8 in 10 days", str.tostring(low80, whole) + " to " + str.tostring(high80, whole))
+    row(3, "So far", inside ? str.tostring(top - bottom, whole) + " (" + str.tostring((top - bottom) / expected * 100, "#") + "%)" : "opens 9:30")
+    string halfHour = late ? str.tostring(int((600 + 30 * mark) / 60)) + ":" + (mark % 2 == 0 ? "00" : "30") : ""
+    row(4, "Based on", late ? "last close + range to " + halfHour : atOpen ? "last close + the night" : "last close")
+    row(5, "New high or low to come", late ? str.tostring((1 - FINAL.get(nz(mark))) * 100, "#") + "% of days" : "always")
